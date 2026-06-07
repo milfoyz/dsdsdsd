@@ -1,0 +1,765 @@
+BOT_TOKEN=8866383603:AAHyPsW7_6PnQZBL31WDJohv-WFB44hy4nI
+ADMIN_IDS=8207246901
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Battle Bot - Telegram battles system like @nftscrapbot
+Система боевых сражений в Telegram
+"""
+
+import sys
+import subprocess
+import importlib
+
+REQUIRED = {
+    "aiogram": "aiogram>=3.20,<4",
+    "aiohttp": "aiohttp>=3.9",
+    "aiosqlite": "aiosqlite>=0.19",
+    "dotenv": "python-dotenv>=1.0",
+}
+
+for module_name, pip_name in REQUIRED.items():
+    try:
+        importlib.import_module(module_name)
+    except ImportError:
+        print(f"[install] {pip_name}")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pip_name])
+
+import os
+import json
+import html
+import random
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+import aiosqlite
+from dotenv import load_dotenv
+from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    User,
+)
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import StatesGroup, State
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "")
+ADMIN_IDS = {int(x.strip()) for x in ADMIN_IDS_RAW.split(",") if x.strip().isdigit()}
+DB_PATH = os.getenv("DB_PATH", "battle_bot.db")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+log = logging.getLogger("battle-bot")
+
+router = Router()
+admin_router = Router()
+
+# ==================== ФУНКЦИИ БД ====================
+
+class DBContext:
+    def __init__(self, conn: aiosqlite.Connection):
+        self.conn = conn
+
+    async def __aenter__(self) -> aiosqlite.Connection:
+        return self.conn
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.conn.close()
+
+
+async def db() -> DBContext:
+    conn = await aiosqlite.connect(DB_PATH, timeout=30)
+    conn.row_factory = aiosqlite.Row
+    return DBContext(conn)
+
+
+async def init_db() -> None:
+    """Инициализировать базу данных"""
+    async with await db() as conn:
+        await conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                rating INTEGER DEFAULT 1000,
+                wins INTEGER DEFAULT 0,
+                losses INTEGER DEFAULT 0,
+                balance REAL DEFAULT 0,
+                created_at TEXT,
+                last_seen TEXT
+            );
+            
+            CREATE TABLE IF NOT EXISTS characters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                health INTEGER DEFAULT 100,
+                attack INTEGER DEFAULT 20,
+                defense INTEGER DEFAULT 10,
+                level INTEGER DEFAULT 1,
+                exp INTEGER DEFAULT 0,
+                created_at TEXT,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+            
+            CREATE TABLE IF NOT EXISTS battles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                player1_id INTEGER NOT NULL,
+                player2_id INTEGER NOT NULL,
+                winner_id INTEGER,
+                player1_damage INTEGER DEFAULT 0,
+                player2_damage INTEGER DEFAULT 0,
+                rounds INTEGER DEFAULT 0,
+                created_at TEXT,
+                ended_at TEXT,
+                FOREIGN KEY(player1_id) REFERENCES users(id),
+                FOREIGN KEY(player2_id) REFERENCES users(id),
+                FOREIGN KEY(winner_id) REFERENCES users(id)
+            );
+            
+            CREATE TABLE IF NOT EXISTS battle_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                battle_id INTEGER NOT NULL,
+                round INTEGER,
+                attacker_id INTEGER,
+                defender_id INTEGER,
+                damage INTEGER,
+                action TEXT,
+                log TEXT,
+                FOREIGN KEY(battle_id) REFERENCES battles(id)
+            );
+            
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                rarity TEXT DEFAULT 'common',
+                attack_bonus INTEGER DEFAULT 0,
+                defense_bonus INTEGER DEFAULT 0,
+                created_at TEXT,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+            
+            CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+            CREATE INDEX IF NOT EXISTS idx_characters_user_id ON characters(user_id);
+            CREATE INDEX IF NOT EXISTS idx_battles_players ON battles(player1_id, player2_id);
+            CREATE INDEX IF NOT EXISTS idx_items_user_id ON items(user_id);
+        """)
+        await conn.commit()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ==================== ФУНКЦИИ ПОЛЬЗОВАТЕЛЕЙ ====================
+
+async def get_or_create_user(user: User) -> dict:
+    """Получить или создать пользователя"""
+    async with await db() as conn:
+        cur = await conn.execute("SELECT * FROM users WHERE id=?", (user.id,))
+        row = await cur.fetchone()
+        
+        if row:
+            await conn.execute(
+                "UPDATE users SET last_seen=? WHERE id=?",
+                (now_iso(), user.id)
+            )
+            await conn.commit()
+            return dict(row)
+        
+        await conn.execute(
+            "INSERT INTO users(id, username, first_name, created_at, last_seen) VALUES(?,?,?,?,?)",
+            (user.id, user.username, user.first_name, now_iso(), now_iso())
+        )
+        await conn.commit()
+        
+        return {
+            "id": user.id,
+            "username": user.username,
+            "first_name": user.first_name,
+            "rating": 1000,
+            "wins": 0,
+            "losses": 0,
+            "balance": 0,
+            "created_at": now_iso(),
+        }
+
+
+async def get_user(user_id: int) -> Optional[dict]:
+    """Получить пользователя"""
+    async with await db() as conn:
+        cur = await conn.execute("SELECT * FROM users WHERE id=?", (user_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def add_balance(user_id: int, amount: float) -> None:
+    """Добавить деньги"""
+    async with await db() as conn:
+        await conn.execute(
+            "UPDATE users SET balance = balance + ? WHERE id=?",
+            (amount, user_id)
+        )
+        await conn.commit()
+
+
+async def add_rating(user_id: int, amount: int) -> None:
+    """Добавить рейтинг"""
+    async with await db() as conn:
+        await conn.execute(
+            "UPDATE users SET rating = rating + ?, wins = wins + 1 WHERE id=?",
+            (amount, user_id)
+        )
+        await conn.commit()
+
+
+async def subtract_rating(user_id: int, amount: int) -> None:
+    """Отнять рейтинг"""
+    async with await db() as conn:
+        current = await conn.execute("SELECT rating FROM users WHERE id=?", (user_id,))
+        row = await current.fetchone()
+        new_rating = max(0, int(row["rating"]) - amount)
+        await conn.execute(
+            "UPDATE users SET rating = ?, losses = losses + 1 WHERE id=?",
+            (new_rating, user_id)
+        )
+        await conn.commit()
+
+
+# ==================== ФУНКЦИИ ПЕРСОНАЖЕЙ ====================
+
+async def create_character(user_id: int, name: str) -> dict:
+    """Создать персонажа"""
+    async with await db() as conn:
+        await conn.execute(
+            "INSERT INTO characters(user_id, name, created_at) VALUES(?,?,?)",
+            (user_id, name, now_iso())
+        )
+        await conn.commit()
+        
+        cur = await conn.execute(
+            "SELECT * FROM characters WHERE user_id=? ORDER BY id DESC LIMIT 1",
+            (user_id,)
+        )
+        row = await cur.fetchone()
+    return dict(row) if row else {}
+
+
+async def get_character(character_id: int) -> Optional[dict]:
+    """Получить персонажа"""
+    async with await db() as conn:
+        cur = await conn.execute("SELECT * FROM characters WHERE id=?", (character_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_user_character(user_id: int) -> Optional[dict]:
+    """Получить персонажа пользователя"""
+    async with await db() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM characters WHERE user_id=? LIMIT 1",
+            (user_id,)
+        )
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_user_characters(user_id: int, limit: int = 10) -> list:
+    """Получить всех персонажей пользователя"""
+    async with await db() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM characters WHERE user_id=? LIMIT ?",
+            (user_id, limit)
+        )
+        rows = await cur.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def update_character_health(character_id: int, health: int) -> None:
+    """Обновить здоровье персонажа"""
+    async with await db() as conn:
+        await conn.execute(
+            "UPDATE characters SET health=? WHERE id=?",
+            (max(0, health), character_id)
+        )
+        await conn.commit()
+
+
+# ==================== ФУНКЦИИ БОЕВ ====================
+
+async def create_battle(player1_id: int, player2_id: int) -> int:
+    """Создать бой"""
+    async with await db() as conn:
+        cur = await conn.execute(
+            "INSERT INTO battles(player1_id, player2_id, created_at) VALUES(?,?,?)",
+            (player1_id, player2_id, now_iso())
+        )
+        await conn.commit()
+        return cur.lastrowid
+
+
+async def get_battle(battle_id: int) -> Optional[dict]:
+    """Получить информацию о бое"""
+    async with await db() as conn:
+        cur = await conn.execute("SELECT * FROM battles WHERE id=?", (battle_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def finish_battle(battle_id: int, winner_id: int, loser_id: int, reward: float) -> None:
+    """Завершить бой"""
+    async with await db() as conn:
+        await conn.execute(
+            "UPDATE battles SET winner_id=?, ended_at=? WHERE id=?",
+            (winner_id, now_iso(), battle_id)
+        )
+        # Добавить награду
+        await conn.execute(
+            "UPDATE users SET balance = balance + ? WHERE id=?",
+            (reward, winner_id)
+        )
+        await conn.commit()
+
+
+async def add_battle_log(battle_id: int, round_num: int, attacker_id: int, defender_id: int, damage: int, action: str, log: str) -> None:
+    """Добавить лог боя"""
+    async with await db() as conn:
+        await conn.execute(
+            "INSERT INTO battle_log(battle_id, round, attacker_id, defender_id, damage, action, log) VALUES(?,?,?,?,?,?,?)",
+            (battle_id, round_num, attacker_id, defender_id, damage, action, log)
+        )
+        await conn.commit()
+
+
+# ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
+
+def ibtn(text: str, callback_data: str = None, url: str = None) -> InlineKeyboardButton:
+    """Кнопка inline"""
+    if callback_data:
+        return InlineKeyboardButton(text=text[:64], callback_data=callback_data[:64])
+    if url:
+        return InlineKeyboardButton(text=text[:64], url=url)
+    return InlineKeyboardButton(text=text[:64], callback_data="noop")
+
+
+def get_stats_str(char: dict) -> str:
+    """Получить строку со статистикой"""
+    return f"❤️ HP: {char['health']} | ⚔️ ATK: {char['attack']} | 🛡️ DEF: {char['defense']} | 📊 LVL: {char['level']}"
+
+
+def calculate_damage(attacker: dict, defender: dict) -> int:
+    """Рассчитать урон"""
+    base_damage = attacker['attack']
+    defense_reduction = defender['defense'] // 2
+    random_factor = random.randint(-5, 15)
+    total_damage = max(1, base_damage - defense_reduction + random_factor)
+    return total_damage
+
+
+async def simulate_battle(battle_id: int, player1_char: dict, player2_char: dict, player1_id: int, player2_id: int) -> tuple[int, str]:
+    """Симулировать бой"""
+    logs = []
+    round_num = 0
+    max_rounds = 20
+    
+    p1_hp = player1_char['health']
+    p2_hp = player2_char['health']
+    
+    while p1_hp > 0 and p2_hp > 0 and round_num < max_rounds:
+        round_num += 1
+        
+        # Ход 1
+        if random.random() > 0.3:  # 70% шанс попадания
+            damage = calculate_damage(player1_char, player2_char)
+            p2_hp -= damage
+            log = f"🔴 Раунд {round_num}: {player1_char['name']} атакует на {damage} урона!"
+            logs.append(log)
+            await add_battle_log(battle_id, round_num, player1_id, player2_id, damage, "attack", log)
+        else:
+            log = f"🔵 Раунд {round_num}: {player1_char['name']} промахнулся!"
+            logs.append(log)
+            await add_battle_log(battle_id, round_num, player1_id, player2_id, 0, "miss", log)
+        
+        if p2_hp <= 0:
+            break
+        
+        # Ход 2
+        if random.random() > 0.3:
+            damage = calculate_damage(player2_char, player1_char)
+            p1_hp -= damage
+            log = f"🔵 {player2_char['name']} атакует на {damage} урона!"
+            logs.append(log)
+            await add_battle_log(battle_id, round_num, player2_id, player1_id, damage, "attack", log)
+        else:
+            log = f"🔴 {player2_char['name']} промахнулся!"
+            logs.append(log)
+            await add_battle_log(battle_id, round_num, player2_id, player1_id, 0, "miss", log)
+    
+    winner = player1_id if p1_hp > 0 else player2_id
+    battle_log = "\n".join(logs[:10])  # Первые 10 логов
+    
+    return winner, battle_log
+
+
+# ==================== КЛАССЫ СОСТОЯНИЙ ====================
+
+class BattleStates(StatesGroup):
+    waiting_opponent = State()
+    in_battle = State()
+    create_character = State()
+
+
+# ==================== КОМАНДЫ ====================
+
+@router.message(CommandStart())
+async def start(message: Message) -> None:
+    """Стартовая команда"""
+    user = await get_or_create_user(message.from_user)
+    
+    text = (
+        f"⚔️ <b>BATTLE BOT</b>\n\n"
+        f"Добро пожаловать, {html.escape(user['first_name'] or 'Боец')}!\n\n"
+        f"📊 Ваша статистика:\n"
+        f"⭐ Рейтинг: <b>{user['rating']}</b>\n"
+        f"🏆 Побед: <b>{user['wins']}</b> | 💀 Поражений: <b>{user['losses']}</b>\n"
+        f"💰 Баланс: <b>{user['balance']:.2f}₽</b>\n\n"
+        f"<i>Создайте персонажа и начните драться!</i>"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⚔️ Начать бой", callback_data="battle:start")],
+        [ibtn("👤 Мой персонаж", callback_data="char:view")],
+        [ibtn("📊 Рейтинг", callback_data="rating:show")],
+        [ibtn("💰 Баланс", callback_data="balance:show")],
+    ])
+    
+    await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("char"))
+async def character_menu(message: Message) -> None:
+    """Меню персонажа"""
+    user = await get_or_create_user(message.from_user)
+    char = await get_user_character(user['id'])
+    
+    if not char:
+        text = "👤 У вас нет персонажа.\n\nСоздайте нового, чтобы начать битвы!"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [ibtn("➕ Создать персонажа", callback_data="char:create")],
+        ])
+        await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    
+    text = (
+        f"👤 <b>ВАШ ПЕРСОНАЖ</b>\n\n"
+        f"<b>Имя:</b> {html.escape(char['name'])}\n"
+        f"{get_stats_str(char)}\n"
+        f"📈 Опыт: {char['exp']}/100\n\n"
+        f"<i>Побеждайте врагов и прокачивайте персонажа!</i>"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⚔️ Вызов на бой", callback_data="battle:challenge")],
+        [ibtn("🔄 Новый персонаж", callback_data="char:create")],
+    ])
+    
+    await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+# ==================== CALLBACK ОБРАБОТЧИКИ ====================
+
+@router.callback_query(F.data == "char:create")
+async def char_create_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Начать создание персонажа"""
+    await state.set_state(BattleStates.create_character)
+    
+    text = (
+        "👤 <b>СОЗДАНИЕ ПЕРСОНАЖА</b>\n\n"
+        "Придумайте имя для своего бойца:"
+    )
+    
+    await callback.message.edit_text(text, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+
+@router.message(BattleStates.create_character)
+async def char_create_finish(message: Message, state: FSMContext) -> None:
+    """Завершить создание персонажа"""
+    name = message.text[:50] if message.text else "Боец"
+    user = await get_or_create_user(message.from_user)
+    
+    char = await create_character(user['id'], name)
+    
+    text = (
+        f"✅ <b>ПЕРСОНАЖ СОЗДАН!</b>\n\n"
+        f"👤 Имя: <b>{html.escape(char['name'])}</b>\n"
+        f"{get_stats_str(char)}\n\n"
+        f"<i>Теперь вы готовы к сражениям!</i>"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⚔️ Начать бой", callback_data="battle:start")],
+    ])
+    
+    await state.clear()
+    await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "battle:start")
+async def battle_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Начать поиск противника"""
+    user = await get_or_create_user(callback.from_user)
+    char = await get_user_character(user['id'])
+    
+    if not char:
+        await callback.answer("Сначала создайте персонажа!", show_alert=True)
+        return
+    
+    await state.set_state(BattleStates.waiting_opponent)
+    
+    text = (
+        f"⚔️ <b>ПОИСК ПРОТИВНИКА</b>\n\n"
+        f"🔍 Ищем подходящего соперника...\n"
+        f"👤 Ваш боец: <b>{html.escape(char['name'])}</b>\n"
+        f"⭐ Рейтинг: <b>{user['rating']}</b>\n\n"
+        f"<i>Это может занять некоторое время</i>"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("❌ Отмена", callback_data="battle:cancel")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await callback.answer()
+    
+    # Симуляция: создаём врага и запускаем бой
+    await asyncio.sleep(2)
+    
+    # Генерируем случайного врага
+    async with await db() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM users WHERE id != ? ORDER BY RANDOM() LIMIT 1",
+            (user['id'],)
+        )
+        opponent_row = await cur.fetchone()
+    
+    if not opponent_row:
+        await callback.message.edit_text(
+            "❌ Противников не найдено. Приходите позже!",
+            parse_mode=ParseMode.HTML
+        )
+        await state.clear()
+        return
+    
+    opponent = dict(opponent_row)
+    opponent_char = await get_user_character(opponent['id'])
+    
+    if not opponent_char:
+        # Создаём противнику персонажа
+        opponent_char = await create_character(opponent['id'], f"Боец{random.randint(1, 999)}")
+    
+    # Создаём бой
+    battle_id = await create_battle(user['id'], opponent['id'])
+    
+    text = (
+        f"⚔️ <b>БОЙ НАЧАЛСЯ!</b>\n\n"
+        f"🔴 {html.escape(char['name'])} (LVL {char['level']})\n"
+        f"{get_stats_str(char)}\n\n"
+        f"🔵 {html.escape(opponent_char['name'])} (LVL {opponent_char['level']})\n"
+        f"{get_stats_str(opponent_char)}\n\n"
+        f"<i>Симуляция боя...</i>"
+    )
+    
+    await callback.message.edit_text(text, parse_mode=ParseMode.HTML)
+    
+    # Симулировать бой
+    await asyncio.sleep(1)
+    winner_id, battle_log = await simulate_battle(
+        battle_id,
+        char,
+        opponent_char,
+        user['id'],
+        opponent['id']
+    )
+    
+    # Завершить бой
+    reward = random.randint(50, 150)
+    await finish_battle(battle_id, winner_id, opponent['id'] if winner_id == user['id'] else user['id'], reward)
+    
+    if winner_id == user['id']:
+        result_text = f"🎉 <b>ВЫ ПОБЕДИЛИ!</b>\n\n+{reward}₽\n\n{battle_log}"
+        await add_rating(user['id'], 50)
+        await subtract_rating(opponent['id'], 30)
+    else:
+        result_text = f"😢 <b>ВЫ ПРОИГРАЛИ!</b>\n\n{battle_log}"
+        await subtract_rating(user['id'], 30)
+        await add_rating(opponent['id'], 50)
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⚔️ Еще один бой", callback_data="battle:start")],
+        [ibtn("👤 Профиль", callback_data="profile:show")],
+    ])
+    
+    await state.clear()
+    await callback.message.edit_text(result_text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@router.callback_query(F.data == "battle:cancel")
+async def battle_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отменить поиск"""
+    await state.clear()
+    await callback.message.edit_text("❌ Поиск отменён")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "char:view")
+async def char_view(callback: CallbackQuery) -> None:
+    """Просмотр персонажа"""
+    user = await get_or_create_user(callback.from_user)
+    char = await get_user_character(user['id'])
+    
+    if not char:
+        await callback.answer("У вас нет персонажа!", show_alert=True)
+        return
+    
+    text = (
+        f"👤 <b>{html.escape(char['name'])}</b>\n\n"
+        f"{get_stats_str(char)}\n"
+        f"📈 Опыт: {char['exp']}/100\n"
+        f"🎖️ Создан: {char['created_at'][:10]}\n"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⬅️ Назад", callback_data="profile:show")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "rating:show")
+async def rating_show(callback: CallbackQuery) -> None:
+    """Показать рейтинг"""
+    async with await db() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM users ORDER BY rating DESC LIMIT 10"
+        )
+        rows = await cur.fetchall()
+    
+    text = "🏆 <b>ТОП 10 РЕЙТИНГА</b>\n\n"
+    for i, row in enumerate(rows, 1):
+        text += f"{i}. {html.escape(row['username'] or f'User{row[\"id\"]}')}: ⭐ {row['rating']}\n"
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⬅️ Назад", callback_data="profile:show")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "balance:show")
+async def balance_show(callback: CallbackQuery) -> None:
+    """Показать баланс"""
+    user = await get_user(callback.from_user.id)
+    
+    if not user:
+        await callback.answer("Пользователь не найден", show_alert=True)
+        return
+    
+    text = (
+        f"💰 <b>ВАШ БАЛАНС</b>\n\n"
+        f"Всего: <b>{user['balance']:.2f}₽</b>\n\n"
+        f"<i>Получайте награды за победы в боях!</i>"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⬅️ Назад", callback_data="profile:show")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "profile:show")
+async def profile_show(callback: CallbackQuery) -> None:
+    """Показать профиль"""
+    user = await get_or_create_user(callback.from_user)
+    char = await get_user_character(user['id'])
+    
+    char_name = char['name'] if char else "Нет персонажа"
+    
+    text = (
+        f"👤 <b>ПРОФИЛЬ</b>\n\n"
+        f"👥 Ник: <b>{html.escape(user['username'] or 'Без ника')}</b>\n"
+        f"👤 Боец: <b>{html.escape(char_name)}</b>\n"
+        f"⭐ Рейтинг: <b>{user['rating']}</b>\n"
+        f"🏆 Побед: <b>{user['wins']}</b>\n"
+        f"💀 Поражений: <b>{user['losses']}</b>\n"
+        f"💰 Баланс: <b>{user['balance']:.2f}₽</b>\n"
+        f"📅 На платформе с: <b>{user['created_at'][:10]}</b>\n"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ibtn("⚔️ Бой", callback_data="battle:start")],
+        [ibtn("👤 Персонаж", callback_data="char:view")],
+        [ibtn("🏆 Рейтинг", callback_data="rating:show")],
+        [ibtn("❌ Закрыть", callback_data="close")],
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "close")
+async def close(callback: CallbackQuery) -> None:
+    """Закрыть"""
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    await callback.answer()
+
+
+# ==================== ГЛАВНАЯ ФУНКЦИЯ ====================
+
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("❌ BOT_TOKEN не установлен в .env")
+    
+    await init_db()
+    
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    
+    dp.include_router(admin_router)
+    dp.include_router(router)
+    
+    try:
+        me = await bot.get_me()
+        log.info(f"✅ Battle Bot запущен: @{me.username}")
+        await dp.start_polling(bot)
+    except Exception as e:
+        log.error(f"❌ Ошибка: {e}")
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("⏹️ Бот остановлен")
